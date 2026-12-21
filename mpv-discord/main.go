@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,13 +23,38 @@ var (
 	presence *discordrpc.Presence
 )
 
-// urlCache maps thumbnail source (URL or local path) -> uploaded Litterbox URL,
-// so we don't re-upload the same image on every 1-second poll tick.
+// urlCache maps thumbnail cache key -> uploaded Litterbox URL, so we don't
+// re-upload the same image on every poll tick. Guarded by thumbMu.
 var urlCache = map[string]string{}
 
-// httpClient has a timeout: getThumbnailImageKey runs synchronously in the
-// poll loop, so a hung Litterbox request must not stall presence updates.
+// httpClient caps Litterbox requests. Uploads run off the poll loop, so a
+// slow host delays only the thumbnail, never presence updates.
 var httpClient = &http.Client{Timeout: 15 * time.Second}
+
+// Thumbnail resolution state. Uploads happen in a goroutine: the presence
+// loop must never block on network I/O, and a failing host must not be
+// retried every tick — that retry spiral against Litterbox's rate limit is
+// what made the thumbnail come and go.
+var (
+	thumbMu        sync.Mutex
+	thumbUploading bool
+	thumbFailAt    time.Time
+	thumbFailKey   string
+)
+
+const thumbRetryBackoff = 60 * time.Second
+
+// cacheKeyFor keys the upload cache by source. Local frame files are reused
+// at a fixed path, so include the file's mtime — otherwise the next video's
+// frame would serve the previous video's thumbnail from cache.
+func cacheKeyFor(source string) string {
+	if !strings.HasPrefix(source, "https://") {
+		if fi, err := os.Stat(source); err == nil {
+			return fmt.Sprintf("%s@%d", source, fi.ModTime().UnixNano())
+		}
+	}
+	return source
+}
 
 func init() {
 	log.SetOutput(os.Stdout)
@@ -99,10 +125,10 @@ func uploadToLitterbox(imageSource string) (string, error) {
 	return result, nil
 }
 
-// getThumbnailImageKey reads the thumbnail source set by discord.lua
-// (either a YouTube https:// URL or a local file path set via user-data),
-// uploads it to Litterbox, caches and returns the URL.
-// Falls back to "mpv" asset key on any error.
+// getThumbnailImageKey reads the thumbnail source set by discord.lua (either
+// a YouTube https:// URL or a local file path set via user-data) and returns
+// the image key to use right now: "mpv" until the background upload finishes,
+// then the Litterbox URL. Never blocks the caller on network I/O.
 func getThumbnailImageKey() string {
 	source, err := client.GetPropertyString("user-data/discord-thumbnail")
 	if err != nil {
@@ -116,20 +142,39 @@ func getThumbnailImageKey() string {
 	if source == "" || source == "mpv" {
 		return "mpv"
 	}
+	key := cacheKeyFor(source)
 
-	if cached, ok := urlCache[source]; ok {
+	thumbMu.Lock()
+	if cached, ok := urlCache[key]; ok {
+		thumbMu.Unlock()
 		return cached
 	}
-
-	lbURL, err := uploadToLitterbox(source)
-	if err != nil {
-		log.Printf("(thumbnail): Litterbox upload failed: %v", err)
-		return "mpv"
+	if thumbUploading {
+		thumbMu.Unlock()
+		return "mpv" // upload in flight; keep the placeholder for this tick
 	}
+	if thumbFailKey == key && time.Since(thumbFailAt) < thumbRetryBackoff {
+		thumbMu.Unlock()
+		return "mpv" // backing off after a failed upload
+	}
+	thumbUploading = true
+	thumbMu.Unlock()
 
-	log.Printf("(thumbnail): %s -> %s", source, lbURL)
-	urlCache[source] = lbURL
-	return lbURL
+	go func() {
+		lbURL, err := uploadToLitterbox(source)
+		thumbMu.Lock()
+		defer thumbMu.Unlock()
+		thumbUploading = false
+		if err != nil {
+			thumbFailAt = time.Now()
+			thumbFailKey = key
+			log.Printf("(thumbnail): Litterbox upload failed: %v (retrying in %s)", err, thumbRetryBackoff)
+			return
+		}
+		urlCache[key] = lbURL
+		log.Printf("(thumbnail): %s -> %s", source, lbURL)
+	}()
+	return "mpv"
 }
 
 func getActivity() (activity discordrpc.Activity, err error) {

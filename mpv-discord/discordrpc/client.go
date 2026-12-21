@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/tnychn/mpv-discord/discordrpc/payloads"
@@ -21,6 +24,9 @@ func (err *ClientError) Error() string { return err.Message }
 type Client struct {
 	cid    string
 	socket net.Conn
+	// sendmu serializes writes: the main loop fires one Update goroutine per
+	// tick, and concurrent writes to the same socket can interleave.
+	sendmu sync.Mutex
 }
 
 func NewClient(cid string) *Client {
@@ -33,20 +39,24 @@ func (c *Client) read() error {
 	if err := c.socket.SetReadDeadline(d); err != nil {
 		return err
 	}
-	// read 1024 bytes data from socket
-	data := make([]byte, 1024)
-	if _, err := c.socket.Read(data); err != nil {
-		return err
-	}
-	// parse first 8 bytes (header)
+	// A single Read can return a short buffer — the header split from the
+	// body, or a READY payload larger than one buffer. Read the 8-byte
+	// header, then exactly Length payload bytes.
 	var header struct {
 		OPCode int32
 		Length int32
 	}
-	if err := binary.Read(bytes.NewReader(data[:8]), binary.LittleEndian, &header); err != nil {
+	if err := binary.Read(c.socket, binary.LittleEndian, &header); err != nil {
 		return err
 	}
-	// parse remaining bytes (payload)
+	if header.Length < 0 || header.Length > 4<<20 {
+		return fmt.Errorf("discord-ipc: absurd frame length %d", header.Length)
+	}
+	data := make([]byte, header.Length)
+	if _, err := io.ReadFull(c.socket, data); err != nil {
+		return err
+	}
+	// parse payload
 	var payload struct {
 		// - case 1
 		Code    int    `json:"code"`
@@ -58,7 +68,7 @@ func (c *Client) read() error {
 			Message string `json:"message"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(bytes.Trim(data[8:], "\x00"), &payload); err != nil {
+	if err := json.Unmarshal(data, &payload); err != nil {
 		return err
 	}
 	// handle error (if any)
@@ -82,7 +92,10 @@ func (c *Client) send(opcode int, payload payloads.Payload) (err error) {
 		return
 	}
 	// send out the payload
-	if _, err = c.socket.Write(buffer.Bytes()); err != nil {
+	c.sendmu.Lock()
+	_, err = c.socket.Write(buffer.Bytes())
+	c.sendmu.Unlock()
+	if err != nil {
 		return
 	}
 	// wait for response and read it

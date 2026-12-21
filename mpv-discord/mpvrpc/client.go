@@ -100,20 +100,29 @@ func (c *Client) shutdown() {
 }
 
 func (c *Client) write(req *request) (*request, error) {
-	defer func() {
-		c.reqid += 1
-	}()
+	defer func() { c.reqid += 1 }()
 	data, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
 	}
-	_, err = c.socket.Write(append(data, '\n'))
-	if err != nil {
+	// Register the request BEFORE sending. mpv can answer in microseconds; if
+	// the response arrived between Write and registration the readloop would
+	// drop it and the caller would block in Response() forever (the daemon
+	// froze on exactly this when ffmpeg extraction preempted the writer).
+	c.mutex.Lock()
+	sock := c.socket
+	if sock == nil {
+		c.mutex.Unlock()
+		return nil, ErrClosed
+	}
+	c.requests[req.RequestID] = req
+	c.mutex.Unlock()
+	if _, err = sock.Write(append(data, '\n')); err != nil {
+		c.mutex.Lock()
+		delete(c.requests, req.RequestID)
+		c.mutex.Unlock()
 		return nil, err
 	}
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	c.requests[req.RequestID] = req
 	return req, nil
 }
 
