@@ -78,31 +78,31 @@ local function extract_local_frame(filepath)
 	-- frame. os.tmpname() produced a fresh name per extraction which raced with
 	-- the binary reading user-data/discord-thumbnail (file gone / replaced).
 	local tmpfile = "/tmp/mpv-discord-thumb.jpg"
-	local fit = "'scale=1280:1280:force_original_aspect_ratio=decrease,pad=1280:1280:(ow-iw)/2:(oh-ih)/2:black'"
-	-- Remove any previous frame first: if both ffmpeg attempts fail, the
-	-- existence check below must not hand back a stale file from an earlier
-	-- (possibly different) video.
+	local fit = "scale=1280:1280:force_original_aspect_ratio=decrease,pad=1280:1280:(ow-iw)/2:(oh-ih)/2:black"
+	-- Remove any previous frame so a failed extraction can't return a stale one.
 	os.remove(tmpfile)
-	local cmd1 = string.format(
-		"%s -y -ss 10 -i %q -vframes 1 -vf " .. fit .. " -q:v 5 %q -loglevel quiet 2>/dev/null",
-		options.ffmpeg_path, filepath, tmpfile
-	)
-	local cmd2 = string.format(
-		"%s -y -i %q -vframes 1 -vf " .. fit .. " -q:v 5 %q -loglevel quiet 2>/dev/null",
-		options.ffmpeg_path, filepath, tmpfile
-	)
-	if os.execute(cmd1) ~= 0 then
-		os.execute(cmd2)
-	end
-	-- Verify file exists and has content
-	local f = io.open(tmpfile, "rb")
-	if f then
-		local size = f:seek("end")
-		f:close()
-		if size and size > 0 then
-			return tmpfile
+	-- -ss 10 yields no frame (but exit code 0) on short files, so check the
+	-- output and retry from the start.
+	for _, seek in ipairs({ "10", "0" }) do
+		-- subprocess takes an argument list: no shell, so file names containing
+		-- $() or backticks are never executed.
+		mp.command_native({
+			name = "subprocess",
+			playback_only = false,
+			args = {
+				options.ffmpeg_path, "-y", "-loglevel", "quiet", "-ss", seek, "-i", filepath,
+				"-frames:v", "1", "-vf", fit, "-q:v", "5", tmpfile,
+			},
+		})
+		local f = io.open(tmpfile, "rb")
+		if f then
+			local size = f:seek("end")
+			f:close()
+			if size and size > 0 then
+				return tmpfile
+			end
+			os.remove(tmpfile)
 		end
-		os.remove(tmpfile)
 	end
 	return nil
 end

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"sync"
 	"time"
@@ -34,11 +36,6 @@ func NewClient(cid string) *Client {
 }
 
 func (c *Client) read() error {
-	// timeout when blocking for too long
-	d := time.Now().Add(time.Second * 3)
-	if err := c.socket.SetReadDeadline(d); err != nil {
-		return err
-	}
 	// A single Read can return a short buffer — the header split from the
 	// body, or a READY payload larger than one buffer. Read the 8-byte
 	// header, then exactly Length payload bytes.
@@ -73,6 +70,9 @@ func (c *Client) read() error {
 	}
 	// handle error (if any)
 	if (payload.Code != 0 && payload.Message != "") || payload.Evt == "ERROR" {
+		if payload.Message == "" { // ERROR events nest the details in data
+			payload.Code, payload.Message = payload.Data.Code, payload.Data.Message
+		}
 		return &ClientError{payload.Code, payload.Message}
 	}
 	return nil
@@ -92,36 +92,66 @@ func (c *Client) send(opcode int, payload payloads.Payload) (err error) {
 		return
 	}
 	// send out the payload
+	if err = c.socket.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return
+	}
 	c.sendmu.Lock()
 	_, err = c.socket.Write(buffer.Bytes())
 	c.sendmu.Unlock()
 	if err != nil {
 		return
 	}
-	// wait for response and read it
-	// return c.read()
-	return nil // NOTE: response error is not handled
+	return nil // replies are consumed by drain()
 }
 
-func (c *Client) Open() (err error) {
+func (c *Client) Open() error {
 	conn, err := pipe.GetPipeSocket()
 	if err != nil {
-		return
+		return err
+	}
+	// Publish the socket only after the handshake succeeds, so IsClosed()
+	// stays true until Discord has answered READY.
+	handshake := &Client{cid: c.cid, socket: conn}
+	if err := handshake.send(0, payloads.Handshake{V: "1", ClientID: c.cid}); err != nil {
+		conn.Close()
+		return err
+	}
+	// The handshake is the only reply worth blocking on.
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		conn.Close()
+		return err
+	}
+	if err := handshake.read(); err != nil {
+		conn.Close()
+		return err
+	}
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+		conn.Close()
+		return err
 	}
 	c.socket = conn
-	if err = c.send(0, payloads.Handshake{V: "1", ClientID: c.cid}); err != nil {
+	go handshake.drain()
+	return nil
+}
+
+// drain consumes replies in the background. Discord can take several seconds
+// to answer an update (for example while it fetches an external image), so
+// updates must not wait for it. Unread replies would fill the socket buffer.
+func (c *Client) drain() {
+	for {
+		err := c.read()
+		if err == nil {
+			continue
+		}
+		var rejected *ClientError
+		if errors.As(err, &rejected) {
+			log.Printf("(discord-ipc): update rejected: %v", err)
+			continue
+		}
+		// Connection is gone: close it so the next write fails and reconnects.
 		c.socket.Close()
-		c.socket = nil
 		return
 	}
-	// Discord replies to the handshake with READY or an error (e.g. invalid
-	// client_id). Surface it — otherwise the client thinks it is connected
-	// while every later update is silently rejected.
-	if err = c.read(); err != nil {
-		c.socket.Close()
-		c.socket = nil
-	}
-	return
 }
 
 func (c *Client) Close() error {

@@ -23,17 +23,31 @@ var (
 	presence *discordrpc.Presence
 )
 
-// urlCache maps thumbnail cache key -> uploaded Litterbox URL, so we don't
-// re-upload the same image on every poll tick. Guarded by thumbMu.
-var urlCache = map[string]string{}
+// urlCache maps thumbnail cache key -> uploaded URL, so we don't re-upload
+// the same image on every poll tick. Guarded by thumbMu.
+var urlCache = map[string]upload{}
 
-// httpClient caps Litterbox requests. Uploads run off the poll loop, so a
+type upload struct {
+	url     string
+	expires time.Time
+}
+
+// Upload endpoints; variables so tests can point them elsewhere.
+var (
+	catboxURL    = "https://catbox.moe/user/api.php"
+	litterboxURL = "https://litterbox.catbox.moe/resources/internals/api.php"
+)
+
+// urlTTL stays below Litterbox's 72 hour retention; catbox links are permanent.
+const urlTTL = 48 * time.Hour
+
+// httpClient caps upload requests. Uploads run off the poll loop, so a
 // slow host delays only the thumbnail, never presence updates.
 var httpClient = &http.Client{Timeout: 15 * time.Second}
 
 // Thumbnail resolution state. Uploads happen in a goroutine: the presence
 // loop must never block on network I/O, and a failing host must not be
-// retried every tick — that retry spiral against Litterbox's rate limit is
+// retried every tick — that retry spiral against a host's rate limit is
 // what made the thumbnail come and go.
 var (
 	thumbMu        sync.Mutex
@@ -89,41 +103,55 @@ func refreshCurrTime() {
 	currTime = time.Now().Local().UnixMilli()
 }
 
-// uploadToLitterbox uploads a local file path or remote https:// URL to
-// Litterbox (litterbox.catbox.moe) with a 72h expiry. No account or API key
-// needed. Returns a clean https://litter.catbox.moe/XXXXXX.jpg URL.
-func uploadToLitterbox(imageSource string) (string, error) {
-	var imageBytes []byte
-	var err error
-
-	imageSource = strings.TrimSpace(imageSource)
-	if strings.HasPrefix(imageSource, "https://") {
-		resp, err := httpClient.Get(imageSource)
-		if err != nil {
-			return "", fmt.Errorf("failed to download image: %w", err)
-		}
-		defer resp.Body.Close()
-		imageBytes, err = io.ReadAll(resp.Body)
-		if err != nil {
-			return "", fmt.Errorf("failed to read image body: %w", err)
-		}
-	} else {
-		imageBytes, err = os.ReadFile(imageSource)
-		if err != nil {
-			return "", fmt.Errorf("failed to read local image: %w", err)
-		}
+// uploadThumbnail uploads a local image to the first host that accepts it and
+// returns its public https URL. Neither host needs an account.
+// catbox uploads are anonymous and permanent.
+func uploadThumbnail(path string) (string, error) {
+	image, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("failed to read local image: %w", err)
 	}
 
+	url, catboxErr := postImage(catboxURL, "fileToUpload", map[string]string{"reqtype": "fileupload"}, image)
+	if catboxErr == nil {
+		return url, nil
+	}
+	log.Printf("(thumbnail): catbox.moe failed: %v, trying Litterbox", catboxErr)
+
+	fields := map[string]string{"reqtype": "fileupload", "time": "72h"}
+	url, err = postImage(litterboxURL, "fileToUpload", fields, image)
+	if err != nil {
+		return "", fmt.Errorf("all hosts failed: catbox.moe: %v; Litterbox: %w", catboxErr, err)
+	}
+	return url, nil
+}
+
+// postImage sends a multipart upload whose response body is the file's URL.
+func postImage(endpoint, fileField string, fields map[string]string, image []byte) (string, error) {
 	body := &bytes.Buffer{}
 	writer := multipart.NewWriter(body)
-	writer.WriteField("reqtype", "fileupload")
-	writer.WriteField("time", "72h")
-	part, _ := writer.CreateFormFile("fileToUpload", "thumbnail.jpg")
-	part.Write(imageBytes)
-	writer.Close()
+	for name, value := range fields {
+		if err := writer.WriteField(name, value); err != nil {
+			return "", err
+		}
+	}
+	part, err := writer.CreateFormFile(fileField, "thumbnail.jpg")
+	if err != nil {
+		return "", err
+	}
+	if _, err := part.Write(image); err != nil {
+		return "", err
+	}
+	if err := writer.Close(); err != nil {
+		return "", err
+	}
 
-	req, _ := http.NewRequest("POST", "https://litterbox.catbox.moe/resources/internals/api.php", body)
+	req, err := http.NewRequest("POST", endpoint, body)
+	if err != nil {
+		return "", err
+	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("User-Agent", "mpv-discord (+https://github.com/axioncs/mpv-discord)")
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -131,15 +159,13 @@ func uploadToLitterbox(imageSource string) (string, error) {
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if err != nil {
-		return "", fmt.Errorf("failed to read Litterbox response: %w", err)
+		return "", err
 	}
-	result := strings.TrimSpace(string(respBytes))
-	log.Printf("(thumbnail): Litterbox response: %s", result)
-
-	if !strings.HasPrefix(result, "https://") {
-		return "", fmt.Errorf("Litterbox upload failed: %s", result)
+	result := strings.TrimSpace(string(data))
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(result, "https://") {
+		return "", fmt.Errorf("HTTP %d: %.120s", resp.StatusCode, result)
 	}
 	return result, nil
 }
@@ -147,7 +173,7 @@ func uploadToLitterbox(imageSource string) (string, error) {
 // getThumbnailImageKey reads the thumbnail source set by discord.lua (either
 // a YouTube https:// URL or a local file path set via user-data) and returns
 // the image key to use right now: "mpv" until the background upload finishes,
-// then the Litterbox URL. Never blocks the caller on network I/O.
+// then the uploaded URL. Never blocks the caller on network I/O.
 func getThumbnailImageKey() string {
 	source, err := client.GetPropertyString("user-data/discord-thumbnail")
 	if err != nil {
@@ -163,16 +189,16 @@ func getThumbnailImageKey() string {
 	}
 	// Directly fetchable https sources (e.g. YouTube thumbnails) go straight
 	// through: Discord's image proxy fetches them reliably, and re-hosting
-	// them on Litterbox only adds a third-party failure point.
+	// them elsewhere only adds a third-party failure point.
 	if strings.HasPrefix(source, "https://") {
 		return source
 	}
 	key := cacheKeyFor(source)
 
 	thumbMu.Lock()
-	if cached, ok := urlCache[key]; ok {
+	if cached, ok := urlCache[key]; ok && time.Now().Before(cached.expires) {
 		thumbMu.Unlock()
-		return cached
+		return cached.url
 	}
 	if thumbUploading {
 		thumbMu.Unlock()
@@ -187,7 +213,7 @@ func getThumbnailImageKey() string {
 
 	log.Printf("(thumbnail): uploading %s ...", source)
 	go func() {
-		lbURL, err := uploadToLitterbox(source)
+		url, err := uploadThumbnail(source)
 		thumbMu.Lock()
 		defer thumbMu.Unlock()
 		thumbUploading = false
@@ -198,24 +224,37 @@ func getThumbnailImageKey() string {
 			thumbFailKey = key
 			thumbFailAt = time.Now()
 			thumbFailCount++
-			log.Printf("(thumbnail): Litterbox upload failed: %v (retry #%d in %s)",
+			log.Printf("(thumbnail): upload failed: %v (retry #%d in %s)",
 				err, thumbFailCount, thumbBackoffDelay(thumbFailCount))
 			return
 		}
 		thumbFailCount = 0
-		urlCache[key] = lbURL
-		log.Printf("(thumbnail): %s -> %s", source, lbURL)
+		urlCache[key] = upload{url, time.Now().Add(urlTTL)}
+		log.Printf("(thumbnail): %s -> %s", source, url)
 	}()
 	return "mpv"
 }
 
+// clamp fits text into Discord's 2..128 character limit; anything outside it
+// makes Discord reject the whole update.
+func clamp(s string) string {
+	r := []rune(s)
+	if len(r) > 128 {
+		return string(r[:127]) + "…"
+	}
+	if len(r) == 1 {
+		return s + " "
+	}
+	return s
+}
+
 func getActivity() (activity discordrpc.Activity, err error) {
 	getProperty := func(key string) (prop interface{}) {
-		prop, err = client.GetProperty(key)
+		prop, _ = client.GetProperty(key) // unavailable property is not fatal
 		return
 	}
 	getPropertyString := func(key string) (prop string) {
-		prop, err = client.GetPropertyString(key)
+		prop, _ = client.GetPropertyString(key)
 		return
 	}
 
@@ -229,7 +268,7 @@ func getActivity() (activity discordrpc.Activity, err error) {
 	activity.LargeImageText = "mpv"
 	if version := getPropertyString("mpv-version"); version != "" {
 		// version looks like "v0.40.0" — strip the leading "v"
-		activity.LargeImageText += " " + version[1:]
+		activity.LargeImageText += " " + strings.TrimPrefix(strings.TrimPrefix(version, "mpv "), "v")
 	}
 
 	// Details
@@ -243,24 +282,32 @@ func getActivity() (activity discordrpc.Activity, err error) {
 	}
 
 	// State
-	if metaArtist != nil {
-		activity.State += " by " + metaArtist.(string)
+	// vid/aid are numbers when a track is selected and false otherwise.
+	// Cover art counts as a video track, so exclude it.
+	_, hasAudio := getProperty("aid").(float64)
+	_, hasVideo := getProperty("vid").(float64)
+	if albumart, ok := getProperty("current-tracks/video/albumart").(bool); ok && albumart {
+		hasVideo = false
 	}
-	if metaAlbum != nil {
-		activity.State += " on " + metaAlbum.(string)
+	kind := "Video"
+	activity.Type = 3 // Watching
+	if !hasVideo && hasAudio {
+		kind = "Audio"
+		activity.Type = 2 // Listening
 	}
+	var parts []string
+	if artist, ok := metaArtist.(string); ok {
+		parts = append(parts, "by "+artist)
+	}
+	if album, ok := metaAlbum.(string); ok {
+		parts = append(parts, "on "+album)
+	}
+	activity.State = strings.Join(parts, " ")
 	if activity.State == "" {
-		if aid, ok := getProperty("aid").(string); !ok || aid != "false" {
-			activity.Type = 2
-			activity.State += "Audio"
-		}
-		activity.State += "/"
-		if vid, ok := getProperty("vid").(string); !ok || vid != "false" {
-			activity.State += "Video"
-			activity.Type = 3
-		}
-		activity.State += (": " + fileFormat)
+		activity.State = kind + ": " + fileFormat
 	}
+	activity.Details = clamp(activity.Details)
+	activity.State = clamp(activity.State)
 
 	// Small Image
 	buffering := getProperty("paused-for-cache")
@@ -368,19 +415,15 @@ func main() {
 			}
 		}
 		if !presence.IsClosed() {
-			go func() {
-				if err = presence.Update(activity); err != nil {
-					if errors.Is(err, syscall.EPIPE) {
-						if err = presence.Close(); err != nil {
-							log.Fatalln(err)
-						}
-						log.Println("(discord-ipc): reconnecting...")
-						go openPresence()
-					} else if !errors.Is(err, io.EOF) {
-						log.Println(err)
-					}
+			if err := presence.Update(activity); err != nil {
+				log.Printf("(discord-ipc): %v, reconnecting...", err)
+				_ = presence.Close()
+				go openPresence()
+				// wait for the new connection before sending again
+				for presence.IsClosed() && !client.IsClosed() {
+					time.Sleep(500 * time.Millisecond)
 				}
-			}()
+			}
 		}
 	}
 }
