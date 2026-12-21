@@ -40,9 +40,28 @@ var (
 	thumbUploading bool
 	thumbFailAt    time.Time
 	thumbFailKey   string
+	thumbFailCount int
 )
 
-const thumbRetryBackoff = 60 * time.Second
+const (
+	thumbBackoffBase = 15 * time.Second
+	thumbBackoffMax  = 60 * time.Second
+)
+
+// thumbBackoffDelay returns the retry delay for the failCount-th consecutive
+// failure of the same source: 15s, 30s, 60s, 60s, ... A fixed long backoff
+// left a dead zone where a single transient failure hid the thumbnail for a
+// whole minute.
+func thumbBackoffDelay(failCount int) time.Duration {
+	if failCount < 1 {
+		failCount = 1
+	}
+	d := thumbBackoffBase << uint(failCount-1)
+	if d > thumbBackoffMax {
+		d = thumbBackoffMax
+	}
+	return d
+}
 
 // cacheKeyFor keys the upload cache by source. Local frame files are reused
 // at a fixed path, so include the file's mtime — otherwise the next video's
@@ -153,24 +172,31 @@ func getThumbnailImageKey() string {
 		thumbMu.Unlock()
 		return "mpv" // upload in flight; keep the placeholder for this tick
 	}
-	if thumbFailKey == key && time.Since(thumbFailAt) < thumbRetryBackoff {
+	if thumbFailKey == key && time.Since(thumbFailAt) < thumbBackoffDelay(thumbFailCount) {
 		thumbMu.Unlock()
-		return "mpv" // backing off after a failed upload
+		return "mpv" // backing off after recent failures for this source
 	}
 	thumbUploading = true
 	thumbMu.Unlock()
 
+	log.Printf("(thumbnail): uploading %s ...", source)
 	go func() {
 		lbURL, err := uploadToLitterbox(source)
 		thumbMu.Lock()
 		defer thumbMu.Unlock()
 		thumbUploading = false
 		if err != nil {
-			thumbFailAt = time.Now()
+			if thumbFailKey != key {
+				thumbFailCount = 0 // different source failed; restart its count
+			}
 			thumbFailKey = key
-			log.Printf("(thumbnail): Litterbox upload failed: %v (retrying in %s)", err, thumbRetryBackoff)
+			thumbFailAt = time.Now()
+			thumbFailCount++
+			log.Printf("(thumbnail): Litterbox upload failed: %v (retry #%d in %s)",
+				err, thumbFailCount, thumbBackoffDelay(thumbFailCount))
 			return
 		}
+		thumbFailCount = 0
 		urlCache[key] = lbURL
 		log.Printf("(thumbnail): %s -> %s", source, lbURL)
 	}()
