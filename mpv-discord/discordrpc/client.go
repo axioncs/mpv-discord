@@ -91,10 +91,24 @@ func (c *Client) send(opcode int, payload payloads.Payload) (err error) {
 }
 
 func (c *Client) Open() (err error) {
-	if c.socket, err = pipe.GetPipeSocket(); err != nil {
+	conn, err := pipe.GetPipeSocket()
+	if err != nil {
 		return
 	}
-	return c.send(0, payloads.Handshake{V: "1", ClientID: c.cid})
+	c.socket = conn
+	if err = c.send(0, payloads.Handshake{V: "1", ClientID: c.cid}); err != nil {
+		c.socket.Close()
+		c.socket = nil
+		return
+	}
+	// Discord replies to the handshake with READY or an error (e.g. invalid
+	// client_id). Surface it — otherwise the client thinks it is connected
+	// while every later update is silently rejected.
+	if err = c.read(); err != nil {
+		c.socket.Close()
+		c.socket = nil
+	}
+	return
 }
 
 func (c *Client) Close() error {

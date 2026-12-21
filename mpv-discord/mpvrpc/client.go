@@ -4,12 +4,13 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"sync"
 
 	"github.com/tnychn/mpv-discord/mpvrpc/pipe"
 )
+
+var ErrClosed = errors.New("mpv-ipc: connection closed")
 
 type Client struct {
 	reqid  int
@@ -23,7 +24,8 @@ type Client struct {
 func NewClient() *Client {
 	client := &Client{reqid: 1}
 	client.mutex = new(sync.Mutex)
-	client.qchan = make(chan struct{})
+	// Buffered so Close() never blocks when readloop has already exited
+	client.qchan = make(chan struct{}, 1)
 	client.requests = make(map[int]*request)
 	return client
 }
@@ -41,33 +43,59 @@ func (c *Client) readloop() {
 		case <-c.qchan:
 			return
 		default:
-			// in case the client is closed already
-			if c.socket == nil {
-				return
-			}
-			// read data from socket
-			data, err := reader.ReadBytes('\n')
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				continue
-			}
-			// unmarshal received data
-			var res response
-			if err = json.Unmarshal(data, &res); err != nil {
-				continue
-			}
-			// handle response
-			c.mutex.Lock()
-			if res.Event != "" {
-				// NOTE: event is not handled
-			} else if req, ok := c.requests[res.RequestID]; ok {
-				delete(c.requests, res.RequestID)
-				req.reschan <- &res
-			}
-			c.mutex.Unlock()
 		}
+		if c.socket == nil {
+			return
+		}
+		// read data from socket
+		data, err := reader.ReadBytes('\n')
+		if err != nil {
+			// Connection died (mpv exited). Fail in-flight requests so the
+			// main loop unblocks instead of waiting on a response that will
+			// never arrive, then mark the client closed. (A bare `break`
+			// here would only exit the select, spinning on EOF forever.)
+			c.failPending(ErrClosed)
+			c.shutdown()
+			return
+		}
+		// unmarshal received data
+		var res response
+		if err = json.Unmarshal(data, &res); err != nil {
+			continue
+		}
+		// handle response
+		c.mutex.Lock()
+		if res.Event != "" {
+			// NOTE: event is not handled
+		} else if req, ok := c.requests[res.RequestID]; ok {
+			delete(c.requests, res.RequestID)
+			req.reschan <- &res
+		}
+		c.mutex.Unlock()
+	}
+}
+
+// failPending wakes every waiter with an error so no goroutine blocks on a
+// dead connection.
+func (c *Client) failPending(err error) {
+	c.mutex.Lock()
+	pending := make([]*request, 0, len(c.requests))
+	for _, req := range c.requests {
+		pending = append(pending, req)
+	}
+	c.requests = make(map[int]*request)
+	c.mutex.Unlock()
+	for _, req := range pending {
+		req.reschan <- &response{Error: err.Error()}
+	}
+}
+
+func (c *Client) shutdown() {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.socket != nil {
+		c.socket.Close()
+		c.socket = nil
 	}
 }
 

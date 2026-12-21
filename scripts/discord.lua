@@ -10,6 +10,8 @@ local options = {
 	socket_path = "/tmp/mpvsocket",
 	use_static_socket_path = true,
 	autohide_threshold = 0,
+	-- Absolute path to ffmpeg; on NixOS "ffmpeg" is usually not on PATH
+	ffmpeg_path = "ffmpeg",
 }
 opts.read_options(options, "discord")
 
@@ -71,15 +73,18 @@ local function extract_local_frame(filepath)
 	-- The pad filter centers the frame in a square canvas (pillarbox/letterbox)
 	-- so Discord doesn't crop the image. Commas in the filter must be escaped
 	-- with \ to prevent ffmpeg treating them as filter separators.
-	local tmpfile = os.tmpname() .. ".jpg"
+	-- Use a fixed, stable path so the companion binary can reliably read the
+	-- frame. os.tmpname() produced a fresh name per extraction which raced with
+	-- the binary reading user-data/discord-thumbnail (file gone / replaced).
+	local tmpfile = "/tmp/mpv-discord-thumb.jpg"
 	local pad = "'pad=max(iw\\,ih):max(iw\\,ih):(ow-iw)/2:(oh-ih)/2:black'"
 	local cmd1 = string.format(
-		"ffmpeg -y -ss 10 -i %q -vframes 1 -vf " .. pad .. " -q:v 5 %q -loglevel quiet 2>/dev/null",
-		filepath, tmpfile
+		"%s -y -ss 10 -i %q -vframes 1 -vf " .. pad .. " -q:v 5 %q -loglevel quiet 2>/dev/null",
+		options.ffmpeg_path, filepath, tmpfile
 	)
 	local cmd2 = string.format(
-		"ffmpeg -y -i %q -vframes 1 -vf " .. pad .. " -q:v 5 %q -loglevel quiet 2>/dev/null",
-		filepath, tmpfile
+		"%s -y -i %q -vframes 1 -vf " .. pad .. " -q:v 5 %q -loglevel quiet 2>/dev/null",
+		options.ffmpeg_path, filepath, tmpfile
 	)
 	if os.execute(cmd1) ~= 0 then
 		os.execute(cmd2)

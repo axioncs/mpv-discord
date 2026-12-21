@@ -26,6 +26,10 @@ var (
 // so we don't re-upload the same image on every 1-second poll tick.
 var urlCache = map[string]string{}
 
+// httpClient has a timeout: getThumbnailImageKey runs synchronously in the
+// poll loop, so a hung Litterbox request must not stall presence updates.
+var httpClient = &http.Client{Timeout: 15 * time.Second}
+
 func init() {
 	log.SetOutput(os.Stdout)
 	log.SetFlags(log.Lmsgprefix)
@@ -49,7 +53,7 @@ func uploadToLitterbox(imageSource string) (string, error) {
 
 	imageSource = strings.TrimSpace(imageSource)
 	if strings.HasPrefix(imageSource, "https://") {
-		resp, err := http.Get(imageSource)
+		resp, err := httpClient.Get(imageSource)
 		if err != nil {
 			return "", fmt.Errorf("failed to download image: %w", err)
 		}
@@ -76,7 +80,7 @@ func uploadToLitterbox(imageSource string) (string, error) {
 	req, _ := http.NewRequest("POST", "https://litterbox.catbox.moe/resources/internals/api.php", body)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -138,11 +142,17 @@ func getActivity() (activity discordrpc.Activity, err error) {
 		return
 	}
 
+	// Refresh first: property reads below can take a while (thumbnail
+	// upload), and the timestamp math must be anchored to wall clock, not
+	// to whenever the reads finished.
+	refreshCurrTime()
+
 	// Large Image
 	activity.LargeImageKey = getThumbnailImageKey()
 	activity.LargeImageText = "mpv"
 	if version := getPropertyString("mpv-version"); version != "" {
-		activity.LargeImageText += " " + version[4:]
+		// version looks like "v0.40.0" — strip the leading "v"
+		activity.LargeImageText += " " + version[1:]
 	}
 
 	// Details
@@ -202,21 +212,20 @@ func getActivity() (activity discordrpc.Activity, err error) {
 		}
 	}
 
-	// Timestamps
-	_duration := getProperty("duration")
-	durationMillis := int64(_duration.(float64))
-	_timePos := getProperty("time-pos")
-	timePosMills := int64(_timePos.(float64))
-
-	startTimePos := currTime - (timePosMills * 1000)
-	duration := startTimePos + (durationMillis * 1000)
-
+	// Timestamps — nil while no file is loaded (e.g. presence started via
+	// keybinding on an empty player); skip instead of panicking. Refresh
+	// currTime *before* computing so the start timestamp tracks wall clock
+	// instead of drifting a tick behind on every update.
 	if pausing != nil && !pausing.(bool) {
-		activity.Timestamps = &discordrpc.ActivityTimestamps{
-			Start: startTimePos,
-			End:   duration,
+		if duration, ok := getProperty("duration").(float64); ok {
+			if timePos, ok := getProperty("time-pos").(float64); ok {
+				startTimePos := currTime - int64(timePos*1000)
+				activity.Timestamps = &discordrpc.ActivityTimestamps{
+					Start: startTimePos,
+					End:   startTimePos + int64(duration*1000),
+				}
+			}
 		}
-		refreshCurrTime()
 	}
 	return
 }
@@ -229,12 +238,19 @@ func openClient() {
 }
 
 func openPresence() {
+	var lastErr string
 	for range time.Tick(500 * time.Millisecond) {
 		if client.IsClosed() {
 			return
 		}
-		if err := presence.Open(); err == nil {
+		err := presence.Open()
+		if err == nil {
 			break
+		}
+		// Log once per distinct failure instead of spamming every retry
+		if msg := err.Error(); msg != lastErr {
+			lastErr = msg
+			log.Printf("(discord-ipc): not connected yet: %v", err)
 		}
 	}
 	log.Println("(discord-ipc): connected")
@@ -260,6 +276,11 @@ func main() {
 	go openPresence()
 
 	for range time.Tick(time.Second) {
+		// mpv gone: stop polling, tear down, and let Discord clear the
+		// presence instead of leaving a frozen one behind.
+		if client.IsClosed() {
+			break
+		}
 		activity, err := getActivity()
 		if err != nil {
 			if errors.Is(err, syscall.EPIPE) {
