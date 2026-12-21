@@ -161,6 +161,12 @@ func getThumbnailImageKey() string {
 	if source == "" || source == "mpv" {
 		return "mpv"
 	}
+	// Directly fetchable https sources (e.g. YouTube thumbnails) go straight
+	// through: Discord's image proxy fetches them reliably, and re-hosting
+	// them on Litterbox only adds a third-party failure point.
+	if strings.HasPrefix(source, "https://") {
+		return source
+	}
 	key := cacheKeyFor(source)
 
 	thumbMu.Lock()

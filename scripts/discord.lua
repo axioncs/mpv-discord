@@ -69,21 +69,26 @@ local function get_youtube_id(url)
 end
 
 local function extract_local_frame(filepath)
-	-- Extract a frame at 10s, fall back to first frame for short files
-	-- The pad filter centers the frame in a square canvas (pillarbox/letterbox)
-	-- so Discord doesn't crop the image. Commas in the filter must be escaped
-	-- with \ to prevent ffmpeg treating them as filter separators.
+	-- Extract a frame at 10s, fall back to first frame for short files.
+	-- Scale to fit a 1280x1280 square, then pad to exact square so Discord
+	-- doesn't crop. 4K sources produced 3840x3840 frames that Discord's
+	-- activity-image pipeline refuses; 1280 is far beyond the ~80px tile it
+	-- is rendered at.
 	-- Use a fixed, stable path so the companion binary can reliably read the
 	-- frame. os.tmpname() produced a fresh name per extraction which raced with
 	-- the binary reading user-data/discord-thumbnail (file gone / replaced).
 	local tmpfile = "/tmp/mpv-discord-thumb.jpg"
-	local pad = "'pad=max(iw\\,ih):max(iw\\,ih):(ow-iw)/2:(oh-ih)/2:black'"
+	local fit = "'scale=1280:1280:force_original_aspect_ratio=decrease,pad=1280:1280:(ow-iw)/2:(oh-ih)/2:black'"
+	-- Remove any previous frame first: if both ffmpeg attempts fail, the
+	-- existence check below must not hand back a stale file from an earlier
+	-- (possibly different) video.
+	os.remove(tmpfile)
 	local cmd1 = string.format(
-		"%s -y -ss 10 -i %q -vframes 1 -vf " .. pad .. " -q:v 5 %q -loglevel quiet 2>/dev/null",
+		"%s -y -ss 10 -i %q -vframes 1 -vf " .. fit .. " -q:v 5 %q -loglevel quiet 2>/dev/null",
 		options.ffmpeg_path, filepath, tmpfile
 	)
 	local cmd2 = string.format(
-		"%s -y -i %q -vframes 1 -vf " .. pad .. " -q:v 5 %q -loglevel quiet 2>/dev/null",
+		"%s -y -i %q -vframes 1 -vf " .. fit .. " -q:v 5 %q -loglevel quiet 2>/dev/null",
 		options.ffmpeg_path, filepath, tmpfile
 	)
 	if os.execute(cmd1) ~= 0 then
